@@ -5,8 +5,12 @@ MCTS (蒙特卡洛树搜索) 智能体模板。
 参考：《深度学习与围棋》第 4 章
 """
 
-from dlgo.gotypes import Player, Point
+import math
+import random
+
+from dlgo.gotypes import Player
 from dlgo.goboard import GameState, Move
+from dlgo.scoring import compute_game_result
 
 __all__ = ["MCTSAgent"]
 
@@ -26,20 +30,24 @@ class MCTSNode:
         prior: 先验概率（来自策略网络，可选）
     """
 
-    def __init__(self, game_state, parent=None, prior=1.0):
+    def __init__(self, game_state, parent=None, prior=1.0, move=None):
         self.game_state = game_state
         self.parent = parent
         self.children = []
         self.visit_count = 0
-        self.value_sum = 0
+        self.value_sum = 0.0
         self.prior = prior
         # TODO: 初始化其他必要属性
+        self.move = move
+        self.untried_moves = list(game_state.legal_moves())
 
     @property
     def value(self):
         """计算平均价值 = value_sum / visit_count，防止除零。"""
         # TODO: 实现价值计算
-        pass
+        if self.visit_count == 0:
+            return 0.0
+        return self.value_sum / self.visit_count
 
     def is_leaf(self):
         """是否为叶节点（未展开）。"""
@@ -62,7 +70,22 @@ class MCTSNode:
             最佳子节点
         """
         # TODO: 实现 UCT 选择
-        pass
+        best_score = float("-inf")
+        best = None
+        parent_visits = max(1, self.visit_count)
+        log_parent_visits = math.log(parent_visits)
+
+        for child in self.children:
+            if child.visit_count == 0:
+                score = float("inf")
+            else:
+                explore = c * math.sqrt(log_parent_visits / child.visit_count)
+                score = child.value + explore
+
+            if score > best_score:
+                best_score = score
+                best = child
+        return best
 
     def expand(self):
         """
@@ -72,7 +95,14 @@ class MCTSNode:
             新创建的子节点（用于后续模拟）
         """
         # TODO: 实现节点展开
-        pass
+        if not self.untried_moves:
+            return None
+
+        move = self.untried_moves.pop(random.randrange(len(self.untried_moves)))
+        next_state = self.game_state.apply_move(move)
+        child = MCTSNode(next_state, parent=self, prior=1.0, move=move)
+        self.children.append(child)
+        return child
 
     def backup(self, value):
         """
@@ -82,7 +112,13 @@ class MCTSNode:
             value: 从当前局面模拟得到的结果（1=胜，0=负，0.5=和）
         """
         # TODO: 实现反向传播
-        pass
+        node = self
+        current_value = value
+        while node is not None:
+            node.visit_count += 1
+            node.value_sum += current_value
+            current_value = 1.0 - current_value
+            node = node.parent
 
 
 class MCTSAgent:
@@ -94,9 +130,10 @@ class MCTSAgent:
         temperature: 温度参数（控制探索程度）
     """
 
-    def __init__(self, num_rounds=1000, temperature=1.0):
+    def __init__(self, num_rounds=1000, temperature=1.0, rollout_max_depth=24):
         self.num_rounds = num_rounds
         self.temperature = temperature
+        self.rollout_max_depth = rollout_max_depth
 
     def select_move(self, game_state: GameState) -> Move:
         """
@@ -118,7 +155,34 @@ class MCTSAgent:
             选定的棋步
         """
         # TODO: 实现 MCTS 主循环
-        pass
+        root = MCTSNode(game_state)
+
+        if root.is_terminal():
+            legal_moves = game_state.legal_moves()
+            return legal_moves[0]
+
+        for _ in range(self.num_rounds):
+            node = root
+
+            # Selection: 沿树向下，直到遇到可展开节点或终局节点
+            while (
+                not node.is_terminal()
+                and not node.untried_moves
+                and node.children
+            ):
+                node = node.best_child()
+
+            # Expansion: 若可展开，新增一个子节点
+            if not node.is_terminal() and node.untried_moves:
+                expanded = node.expand()
+                if expanded is not None:
+                    node = expanded
+
+            # Simulation + Backup
+            value = self._simulate(node.game_state)
+            node.backup(value)
+
+        return self._select_best_move(root)
 
     def _simulate(self, game_state):
         """
@@ -137,7 +201,18 @@ class MCTSAgent:
             从当前玩家视角的结果（1=胜, 0=负, 0.5=和）
         """
         # TODO: 实现快速模拟（含两种优化策略）
-        pass
+        rollout_player = game_state.next_player
+        current_state = game_state
+
+        # 优化1：限制模拟深度，避免每次都rollout到很深终局。
+        for _ in range(self.rollout_max_depth):
+            if current_state.is_over():
+                break
+            move = self._heuristic_rollout_move(current_state)
+            current_state = current_state.apply_move(move)
+
+        # 若提前截断，则用当前局面静态评估近似终局结果。
+        return self._evaluate_state(current_state, rollout_player)
 
     def _select_best_move(self, root):
         """
@@ -150,4 +225,98 @@ class MCTSAgent:
             最佳棋步
         """
         # TODO: 根据访问次数或价值选择
-        pass
+        if not root.children:
+            legal_moves = root.game_state.legal_moves()
+            return legal_moves[0]
+
+        if self.temperature <= 1e-6:
+            best_child = max(
+                root.children,
+                key=lambda child: (child.visit_count, child.value),
+            )
+            return best_child.move
+
+        # 基于访问次数做温度采样：temperature 越高越探索。
+        weights = []
+        for child in root.children:
+            visits = max(1, child.visit_count)
+            weights.append(visits ** (1.0 / self.temperature))
+        selected = random.choices(root.children, weights=weights, k=1)[0]
+        return selected.move
+
+    def _heuristic_rollout_move(self, game_state: GameState) -> Move:
+        """启发式rollout策略：优先提子、高气落子，并弱化无意义pass/resign。"""
+        legal_moves = game_state.legal_moves()
+        play_moves = [move for move in legal_moves if move.is_play]
+
+        if not play_moves:
+            for move in legal_moves:
+                if move.is_pass:
+                    return move
+            return random.choice(legal_moves)
+
+        board = game_state.board
+        player = game_state.next_player
+        opponent = player.other
+
+        # 启发式1：若该点可直接提掉对方“仅剩一口气”的棋串，优先考虑。
+        capture_moves = []
+        for move in play_moves:
+            for neighbor in move.point.neighbors():
+                if not board.is_on_grid(neighbor):
+                    continue
+                neighbor_string = board.get_go_string(neighbor)
+                if (
+                    neighbor_string is not None
+                    and neighbor_string.color == opponent
+                    and neighbor_string.num_liberties == 1
+                    and move.point in neighbor_string.liberties
+                ):
+                    capture_moves.append(move)
+                    break
+
+        if capture_moves:
+            return random.choice(capture_moves)
+
+        best_score = float("-inf")
+        best_moves = []
+
+        for move in play_moves:
+            # 启发式2：局部“潜在气” + 中央偏好。
+            local_liberties = 0
+            friendly_neighbors = 0
+            for neighbor in move.point.neighbors():
+                if not board.is_on_grid(neighbor):
+                    continue
+                stone = board.get(neighbor)
+                if stone is None:
+                    local_liberties += 1
+                elif stone == player:
+                    friendly_neighbors += 1
+
+            center_row = (game_state.board.num_rows + 1) / 2.0
+            center_col = (game_state.board.num_cols + 1) / 2.0
+            dist_to_center = abs(move.point.row - center_row) + abs(
+                move.point.col - center_col
+            )
+
+            score = 0.0
+            score += local_liberties * 1.8
+            score += friendly_neighbors * 0.8
+            score += -0.2 * dist_to_center
+
+            if score > best_score:
+                best_score = score
+                best_moves = [move]
+            elif score == best_score:
+                best_moves.append(move)
+
+        return random.choice(best_moves)
+
+    def _evaluate_state(self, game_state: GameState, player: Player) -> float:
+        result = compute_game_result(game_state)
+        if result.winner == player:
+            return 1.0
+        if result.winner == player.other:
+            return 0.0
+        return 0.5
