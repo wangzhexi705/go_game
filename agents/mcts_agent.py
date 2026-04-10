@@ -5,11 +5,8 @@ MCTS (蒙特卡洛树搜索) 智能体模板。
 参考：《深度学习与围棋》第 4 章
 """
 
-import math
-import random
-
+from dlgo.gotypes import Player, Point
 from dlgo.goboard import GameState, Move
-from dlgo.scoring import compute_game_result
 
 __all__ = ["MCTSAgent"]
 
@@ -29,22 +26,20 @@ class MCTSNode:
         prior: 先验概率（来自策略网络，可选）
     """
 
-    def __init__(self, game_state, parent=None, prior=1.0, move=None):
+    def __init__(self, game_state, parent=None, prior=1.0):
         self.game_state = game_state
         self.parent = parent
         self.children = []
         self.visit_count = 0
-        self.value_sum = 0.0
+        self.value_sum = 0
         self.prior = prior
-        self.move = move
-        self._expanded = False
+        # TODO: 初始化其他必要属性
 
     @property
     def value(self):
         """计算平均价值 = value_sum / visit_count，防止除零。"""
-        if self.visit_count == 0:
-            return 0.0
-        return self.value_sum / self.visit_count
+        # TODO: 实现价值计算
+        pass
 
     def is_leaf(self):
         """是否为叶节点（未展开）。"""
@@ -66,20 +61,8 @@ class MCTSNode:
         Returns:
             最佳子节点
         """
-        assert self.children, "best_child 只能在有子节点时调用"
-
-        parent_visits = max(1, self.visit_count)
-
-        def uct_score(child):
-            if child.visit_count == 0:
-                return float("inf")
-            exploit = child.value
-            explore = c * math.sqrt(
-                math.log(parent_visits) / child.visit_count
-            )
-            return exploit + explore
-
-        return max(self.children, key=uct_score)
+        # TODO: 实现 UCT 选择
+        pass
 
     def expand(self):
         """
@@ -88,32 +71,8 @@ class MCTSNode:
         Returns:
             新创建的子节点（用于后续模拟）
         """
-        if self._expanded:
-            if not self.children:
-                return self
-            unvisited = [child for child in self.children if child.visit_count == 0]
-            if unvisited:
-                return random.choice(unvisited)
-            return random.choice(self.children)
-
-        legal_moves = self.game_state.legal_moves()
-        # 在搜索树中不主动扩展 resign，减少无意义分支。
-        legal_moves = [move for move in legal_moves if not move.is_resign]
-
-        for move in legal_moves:
-            child_state = self.game_state.apply_move(move)
-            child_node = MCTSNode(
-                game_state=child_state,
-                parent=self,
-                prior=1.0,
-                move=move,
-            )
-            self.children.append(child_node)
-
-        self._expanded = True
-        if not self.children:
-            return self
-        return random.choice(self.children)
+        # TODO: 实现节点展开
+        pass
 
     def backup(self, value):
         """
@@ -122,14 +81,8 @@ class MCTSNode:
         Args:
             value: 从当前局面模拟得到的结果（1=胜，0=负，0.5=和）
         """
-        node = self
-        current_value = value
-        while node is not None:
-            node.visit_count += 1
-            node.value_sum += current_value
-            node = node.parent
-            if current_value != 0.5:
-                current_value = 1.0 - current_value
+        # TODO: 实现反向传播
+        pass
 
 
 class MCTSAgent:
@@ -141,10 +94,9 @@ class MCTSAgent:
         temperature: 温度参数（控制探索程度）
     """
 
-    def __init__(self, num_rounds=1000, temperature=1.0, rollout_depth=24):
+    def __init__(self, num_rounds=1000, temperature=1.0):
         self.num_rounds = num_rounds
         self.temperature = temperature
-        self.rollout_depth = rollout_depth
 
     def select_move(self, game_state: GameState) -> Move:
         """
@@ -165,26 +117,8 @@ class MCTSAgent:
         Returns:
             选定的棋步
         """
-        root = MCTSNode(game_state)
-
-        for _ in range(self.num_rounds):
-            node = root
-
-            # 1) Selection
-            while not node.is_terminal() and not node.is_leaf():
-                node = node.best_child(c=self.temperature)
-
-            # 2) Expansion
-            if not node.is_terminal():
-                node = node.expand()
-
-            # 3) Simulation
-            value = self._simulate(node.game_state)
-
-            # 4) Backup
-            node.backup(value)
-
-        return self._select_best_move(root)
+        # TODO: 实现 MCTS 主循环
+        pass
 
     def _simulate(self, game_state):
         """
@@ -202,52 +136,8 @@ class MCTSAgent:
         Returns:
             从当前玩家视角的结果（1=胜, 0=负, 0.5=和）
         """
-        rollout_state = game_state
-        start_player = game_state.next_player
-
-        for _ in range(self.rollout_depth):
-            if rollout_state.is_over():
-                break
-
-            legal_moves = [m for m in rollout_state.legal_moves() if not m.is_resign]
-
-            play_moves = [m for m in legal_moves if m.is_play]
-            pass_moves = [m for m in legal_moves if m.is_pass]
-
-            if play_moves:
-                capture_moves = [
-                    m
-                    for m in play_moves
-                    if self._is_capture_move(rollout_state, m)
-                ]
-                if capture_moves:
-                    move = random.choice(capture_moves)
-                else:
-                    safe_moves = [
-                        m
-                        for m in play_moves
-                        if self._has_enough_liberties_after_play(rollout_state, m)
-                    ]
-                    if safe_moves and random.random() < 0.8:
-                        move = random.choice(safe_moves)
-                    else:
-                        move = random.choice(play_moves)
-            elif pass_moves:
-                move = pass_moves[0]
-            else:
-                move = Move.pass_turn()
-
-            rollout_state = rollout_state.apply_move(move)
-
-        # 终局或深度限制后的快速评估
-        if rollout_state.is_over():
-            winner = rollout_state.winner()
-        else:
-            winner = compute_game_result(rollout_state).winner
-
-        if winner is None:
-            return 0.5
-        return 1.0 if winner == start_player else 0.0
+        # TODO: 实现快速模拟（含两种优化策略）
+        pass
 
     def _select_best_move(self, root):
         """
@@ -259,45 +149,5 @@ class MCTSAgent:
         Returns:
             最佳棋步
         """
-        if not root.children:
-            root.expand()
-
-        if not root.children:
-            return Move.pass_turn()
-
-        best_child = max(
-            root.children,
-            key=lambda child: (child.visit_count, child.value),
-        )
-        return best_child.move
-
-    def _is_capture_move(self, game_state, move):
-        """启发式：若该手可立即提子，则优先。"""
-        if not move.is_play:
-            return False
-
-        board = game_state.board
-        opponent = game_state.next_player.other
-        for neighbor in move.point.neighbors():
-            if not board.is_on_grid(neighbor):
-                continue
-            neighbor_string = board.get_go_string(neighbor)
-            if neighbor_string is None:
-                continue
-            if (
-                neighbor_string.color == opponent
-                and neighbor_string.num_liberties == 1
-            ):
-                return True
-        return False
-
-    def _has_enough_liberties_after_play(self, game_state, move):
-        """启发式：减少明显亏损着法（落子后至少保留 2 口气）。"""
-        if not move.is_play:
-            return False
-
-        next_state = game_state.apply_move(move)
-        new_string = next_state.board.get_go_string(move.point)
-        if new_string is None:
-            return False
-        return new_string.num_liberties >= 2
+        # TODO: 根据访问次数或价值选择
+        pass

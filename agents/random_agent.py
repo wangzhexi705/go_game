@@ -23,7 +23,7 @@ class RandomAgent:
 
     def __init__(self):
         """初始化随机智能体（无需特殊参数）"""
-        # 保留构造函数，便于后续扩展随机策略参数。
+        # 预留可扩展初始化逻辑，当前随机策略不依赖额外状态。
         pass
 
     def select_move(self, game_state: GameState) -> Move:
@@ -36,6 +36,9 @@ class RandomAgent:
         Returns:
             随机选择的合法 Move
         """
+        # TODO: 学生实现
+        # 提示：使用 game_state.legal_moves() 获取所有合法棋步
+        # 提示：使用 random.choice() 随机选择
         legal_moves = game_state.legal_moves()
         return random.choice(legal_moves)
 
