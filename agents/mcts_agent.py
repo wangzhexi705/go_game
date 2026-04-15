@@ -39,12 +39,20 @@ class MCTSNode:
         self.prior = prior
         # TODO: 初始化其他必要属性
         self.move = move
-        legal_moves = list(game_state.legal_moves())
-        play_moves = [m for m in legal_moves if m.is_play]
-        pass_moves = [m for m in legal_moves if m.is_pass]
-        # 树搜索中默认不扩展 resign，避免在浅预算时被低价值动作污染。
-        # 同时保留 pass，确保对局能自然收束。
-        self.untried_moves = play_moves + pass_moves
+        # 为了性能：不要在每个节点构造时调用 legal_moves()（会枚举全棋盘并做大量深拷贝）。
+        # 改为：维护“可尝试候选点（空点）+ pass”，在 expand() 时仅对抽到的少量候选做合法性检查。
+        board = game_state.board
+        candidates = []
+        for row in range(1, board.num_rows + 1):
+            for col in range(1, board.num_cols + 1):
+                pt = Point(row, col)
+                if board.get(pt) is None:
+                    candidates.append(pt)
+        candidates.append(None)  # None 表示 pass
+        self._untried_candidates = candidates
+
+    def has_untried_moves(self) -> bool:
+        return bool(self._untried_candidates)
 
     @property
     def value(self):
@@ -74,25 +82,26 @@ class MCTSNode:
         Returns:
             最佳子节点
         """
-        # TODO: 实现 UCT 选择
+        # 使用 PUCT（带先验）替代纯 UCT：
+        # score = Q + U
+        # Q: 从父节点视角的胜率（child.value 是子节点下一手玩家视角）
+        # U: 先验引导的探索项
         best_score = float("-inf")
         best = None
         parent_visits = max(1, self.visit_count)
-        log_parent_visits = math.log(parent_visits)
+        sqrt_parent = math.sqrt(parent_visits)
 
         for child in self.children:
-            if child.visit_count == 0:
-                score = float("inf")
-            else:
-                explore = c * math.sqrt(log_parent_visits / child.visit_count)
-                score = (1 - child.value) + explore
+            q = 1.0 - child.value
+            u = c * child.prior * (sqrt_parent / (1.0 + child.visit_count))
+            score = q + u
 
             if score > best_score:
                 best_score = score
                 best = child
         return best
 
-    def expand(self):
+    def expand(self, prior_fn=None):
         """
         展开节点：为所有合法棋步创建子节点。
 
@@ -100,14 +109,25 @@ class MCTSNode:
             新创建的子节点（用于后续模拟）
         """
         # TODO: 实现节点展开
-        if not self.untried_moves:
-            return None
+        while self._untried_candidates:
+            idx = random.randrange(len(self._untried_candidates))
+            pt = self._untried_candidates.pop(idx)
+            if pt is None:
+                move = Move.pass_turn()
+            else:
+                move = Move.play(pt)
+                if not self.game_state.is_valid_move(move):
+                    continue
 
-        move = self.untried_moves.pop(random.randrange(len(self.untried_moves)))
-        next_state = self.game_state.apply_move(move)
-        child = MCTSNode(next_state, parent=self, prior=1.0, move=move)
-        self.children.append(child)
-        return child
+            next_state = self.game_state.apply_move(move)
+            prior = 1.0
+            if prior_fn is not None:
+                prior = float(prior_fn(self.game_state, move))
+            child = MCTSNode(next_state, parent=self, prior=prior, move=move)
+            self.children.append(child)
+            return child
+
+        return None
 
     def backup(self, value):
         """
@@ -135,11 +155,14 @@ class MCTSAgent:
         temperature: 温度参数（控制探索程度）
     """
 
-    def __init__(self, num_rounds=120, temperature=0.0, rollout_max_depth=20):
+    def __init__(self, num_rounds=300, temperature=0.0, rollout_max_depth=20):
         self.num_rounds = num_rounds
         self.temperature = temperature
         self.rollout_max_depth = rollout_max_depth
         self.pass_visit_ratio = 0.92
+        # rollout/评估缓存（key: (next_player, zobrist_hash)）
+        self._eval_cache = {}
+        self._eval_cache_max = 50_000
 
     def select_move(self, game_state: GameState) -> Move:
         """
@@ -173,14 +196,14 @@ class MCTSAgent:
             # Selection: 沿树向下，直到遇到可展开节点或终局节点
             while (
                 not node.is_terminal()
-                and not node.untried_moves
+                and not node.has_untried_moves()  # 已经没有可扩展候选（fully expanded）
                 and node.children
             ):
-                node = node.best_child()
-
+                node = node.best_child()   # 用 UCT 选择最佳子节点
+                
             # Expansion: 若可展开，新增一个子节点
-            if not node.is_terminal() and node.untried_moves:
-                expanded = node.expand()
+            if not node.is_terminal() and node.has_untried_moves():
+                expanded = node.expand(prior_fn=self._prior_for_move)
                 if expanded is not None:
                     node = expanded
 
@@ -207,18 +230,133 @@ class MCTSAgent:
             从当前玩家视角的结果（1=胜, 0=负, 0.5=和）
         """
         # TODO: 实现快速模拟（含两种优化策略）
-        rollout_player = game_state.next_player
         current_state = game_state
+        rollout_player = game_state.next_player
 
-        # 优化1：限制模拟深度，避免每次都rollout到很深终局。
-        for _ in range(self.rollout_max_depth):
+        consecutive_passes = 0
+
+        # 深度截断：让每次 rollout 足够快，从而在相同 rounds 下更强。
+        for _depth in range(max(1, int(self.rollout_max_depth))):
             if current_state.is_over():
                 break
+
             move = self._heuristic_rollout_move(current_state)
             current_state = current_state.apply_move(move)
 
-        # 若提前截断，则用当前局面静态评估近似终局结果。
-        return self._evaluate_state(current_state, rollout_player)
+            if move.is_pass:
+                consecutive_passes += 1
+            else:
+                consecutive_passes = 0
+
+            if consecutive_passes >= 2:
+                break
+
+        if current_state.is_over():
+            return self._evaluate_state(current_state, rollout_player)
+        return self._fast_evaluate_state(current_state, rollout_player)
+
+    def _fast_evaluate_state(self, game_state: GameState, player: Player) -> float:
+        """非终局时的快速估值（返回 [0,1] 概率），用于深度截断 rollout。"""
+        cache_key = (player, game_state.board.zobrist_hash())
+        cached = self._eval_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        board = game_state.board
+        my_stones = 0
+        opp_stones = 0
+        my_liberties = 0
+        opp_liberties = 0
+        seen_strings = set()
+
+        for row in range(1, board.num_rows + 1):
+            for col in range(1, board.num_cols + 1):
+                pt = Point(row, col)
+                color = board.get(pt)
+                if color is None:
+                    continue
+                string = board.get_go_string(pt)
+                string_id = id(string)
+                if string_id in seen_strings:
+                    continue
+                seen_strings.add(string_id)
+
+                stones_cnt = len(string.stones)
+                libs_cnt = string.num_liberties
+                if color == player:
+                    my_stones += stones_cnt
+                    my_liberties += libs_cnt
+                else:
+                    opp_stones += stones_cnt
+                    opp_liberties += libs_cnt
+
+        stone_term = my_stones - opp_stones
+        liberty_term = my_liberties - opp_liberties
+        side_to_move_bonus = 0.1 if game_state.next_player == player else -0.1
+        raw = 1.0 * stone_term + 0.35 * liberty_term + side_to_move_bonus
+
+        # 将启发式分数映射到 [0,1]，避免回传出现极端值导致学习不稳。
+        scale = 6.0
+        prob = 1.0 / (1.0 + math.exp(-raw / scale))
+
+        if len(self._eval_cache) >= self._eval_cache_max:
+            # 简单随机淘汰，避免无界增长（不追求严格 LRU）。
+            for _ in range(200):
+                self._eval_cache.pop(next(iter(self._eval_cache)), None)
+        self._eval_cache[cache_key] = prob
+        return prob
+
+    def _prior_for_move(self, game_state: GameState, move: Move) -> float:
+        """扩展时为子节点设置启发式先验（正数）。"""
+        if not move.is_play:
+            return 0.05
+
+        score = self._move_heuristic_score(game_state, move.point)
+
+        # 压缩到 (0,1] 作为 PUCT prior。
+        prior = 1.0 / (1.0 + math.exp(-score))
+        return max(0.05, min(1.0, prior))
+
+    def _move_heuristic_score(self, game_state: GameState, point: Point) -> float:
+        board = game_state.board
+        player = game_state.next_player
+        opponent = player.other
+
+        capture_potential = 0
+        save_atari = 0
+        atari_threat = 0
+        local_liberties = 0
+        connect_bonus = 0
+
+        for neighbor in point.neighbors():
+            if not board.is_on_grid(neighbor):
+                continue
+            neighbor_string = board.get_go_string(neighbor)
+            if neighbor_string is None:
+                local_liberties += 1
+                continue
+            if neighbor_string.color == opponent:
+                if neighbor_string.num_liberties == 1 and point in neighbor_string.liberties:
+                    capture_potential += len(neighbor_string.stones)
+                elif neighbor_string.num_liberties == 2 and point in neighbor_string.liberties:
+                    atari_threat += 1
+            else:
+                connect_bonus += 1
+                if neighbor_string.num_liberties == 1 and point in neighbor_string.liberties:
+                    save_atari += 1
+
+        center_row = (board.num_rows + 1) / 2.0
+        center_col = (board.num_cols + 1) / 2.0
+        center_penalty = abs(point.row - center_row) + abs(point.col - center_col)
+
+        score = 0.0
+        score += capture_potential * 2.2
+        score += save_atari * 1.4
+        score += atari_threat * 0.6
+        score += local_liberties * 0.25
+        score += connect_bonus * 0.15
+        score += -0.08 * center_penalty
+        return score
 
     def _select_best_move(self, root):
         """
@@ -304,72 +442,54 @@ class MCTSAgent:
 
     def _heuristic_rollout_move(self, game_state: GameState) -> Move:
         """启发式rollout策略：优先提子、高气落子，并弱化无意义pass/resign。"""
-        legal_moves = game_state.legal_moves()
-        play_moves = [move for move in legal_moves if move.is_play]
-
-        if not play_moves:
-            for move in legal_moves:
-                if move.is_pass:
-                    return move
-            return random.choice(legal_moves)
-
         board = game_state.board
-        player = game_state.next_player
-        opponent = player.other
+        total = board.num_rows * board.num_cols
 
-        # 启发式1：若该点可直接提掉对方“仅剩一口气”的棋串，优先考虑。
-        capture_moves = []
-        for move in play_moves:
-            for neighbor in move.point.neighbors():
-                if not board.is_on_grid(neighbor):
-                    continue
-                neighbor_string = board.get_go_string(neighbor)
-                if (
-                    neighbor_string is not None
-                    and neighbor_string.color == opponent
-                    and neighbor_string.num_liberties == 1
-                    and move.point in neighbor_string.liberties
-                ):
-                    capture_moves.append(move)
-                    break
+        empties = []
+        for r in range(1, board.num_rows + 1):
+            for c in range(1, board.num_cols + 1):
+                pt = Point(r, c)
+                if board.get(pt) is None:
+                    empties.append(pt)
 
-        if capture_moves:
-            return random.choice(capture_moves)
+        if not empties:
+            return Move.pass_turn()
 
-        best_score = float("-inf")
-        best_moves = []
+        # 晚盘或对手刚 pass：更倾向于 pass 收官。
+        if len(empties) <= total // 8 or (
+            game_state.last_move is not None and game_state.last_move.is_pass
+        ):
+            return Move.pass_turn()
 
-        for move in play_moves:
-            # 启发式2：局部“潜在气” + 中央偏好。
-            local_liberties = 0
-            friendly_neighbors = 0
-            for neighbor in move.point.neighbors():
-                if not board.is_on_grid(neighbor):
-                    continue
-                stone = board.get(neighbor)
-                if stone is None:
-                    local_liberties += 1
-                elif stone == player:
-                    friendly_neighbors += 1
+        # 少量随机探索，避免 rollout 过度确定性导致偏差。
+        if random.random() < 0.06:
+            for _ in range(8):
+                pt = random.choice(empties)
+                mv = Move.play(pt)
+                if game_state.is_valid_move(mv):
+                    return mv
+            return Move.pass_turn()
 
-            center_row = (game_state.board.num_rows + 1) / 2.0
-            center_col = (game_state.board.num_cols + 1) / 2.0
-            dist_to_center = abs(move.point.row - center_row) + abs(
-                move.point.col - center_col
-            )
+        # 先启发式打分，再只验证前若干名的合法性（大幅减少深拷贝次数）。
+        scored = sorted(
+            empties,
+            key=lambda pt: self._move_heuristic_score(game_state, pt),
+            reverse=True,
+        )
 
-            score = 0.0
-            score += local_liberties * 1.8
-            score += friendly_neighbors * 0.8
-            score += -0.2 * dist_to_center
+        for pt in scored[:10]:
+            mv = Move.play(pt)
+            if game_state.is_valid_move(mv):
+                return mv
 
-            if score > best_score:
-                best_score = score
-                best_moves = [move]
-            elif score == best_score:
-                best_moves.append(move)
+        # 兜底：随机试几个合法点。
+        for _ in range(10):
+            pt = random.choice(empties)
+            mv = Move.play(pt)
+            if game_state.is_valid_move(mv):
+                return mv
 
-        return random.choice(best_moves)
+        return Move.pass_turn()
 
     def _evaluate_state(self, game_state: GameState, player: Player) -> float:
         result = compute_game_result(game_state)

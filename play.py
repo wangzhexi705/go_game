@@ -31,7 +31,7 @@ def mcts_agent(game_state):
     """MCTS 智能体（占位，学生实现后替换）。"""
     try:
         from agents.mcts_agent import MCTSAgent
-        agent = MCTSAgent(num_rounds=120, temperature=0.0, rollout_max_depth=20)
+        agent = MCTSAgent(num_rounds=300, temperature=0.0, rollout_max_depth=20)
         return agent.select_move(game_state)
     except ImportError as e:
         print(f"[WARN] MCTSAgent 未实现或导入错误: {e}")
