@@ -80,7 +80,7 @@ class MCTSNode:
                 score = float("inf")
             else:
                 explore = c * math.sqrt(log_parent_visits / child.visit_count)
-                score = child.value + explore
+                score = (1 - child.value) + explore
 
             if score > best_score:
                 best_score = score

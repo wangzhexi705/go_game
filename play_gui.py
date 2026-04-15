@@ -133,8 +133,15 @@ class GoMainWindow(QMainWindow):
         self.info_label = QLabel()
         self.board_widget = BoardWidget(self)
 
-        self.agent_combo = QComboBox()
-        self.agent_combo.addItems(["mcts", "random"])
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["human vs ai", "ai vs ai"])
+
+        self.black_agent_combo = QComboBox()
+        self.black_agent_combo.addItems(["mcts", "random"])
+
+        self.white_agent_combo = QComboBox()
+        self.white_agent_combo.addItems(["mcts", "random"])
+        self.white_agent_combo.setCurrentText("random")
 
         self.size_combo = QComboBox()
         self.size_combo.addItems(["5", "9"])
@@ -155,13 +162,19 @@ class GoMainWindow(QMainWindow):
         self.new_btn.clicked.connect(self.new_game)
         self.pass_btn.clicked.connect(self.human_pass)
         self.resign_btn.clicked.connect(self.human_resign)
-        self.agent_combo.currentTextChanged.connect(self._refresh_status_only)
+        self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
+        self.black_agent_combo.currentTextChanged.connect(self._refresh_status_only)
+        self.white_agent_combo.currentTextChanged.connect(self._refresh_status_only)
         self.size_combo.currentTextChanged.connect(self._on_size_changed)
         self.side_combo.currentTextChanged.connect(self._on_side_changed)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel("Agent"))
-        top.addWidget(self.agent_combo)
+        top.addWidget(QLabel("Mode"))
+        top.addWidget(self.mode_combo)
+        top.addWidget(QLabel("Black AI"))
+        top.addWidget(self.black_agent_combo)
+        top.addWidget(QLabel("White AI"))
+        top.addWidget(self.white_agent_combo)
         top.addWidget(QLabel("Board"))
         top.addWidget(self.size_combo)
         top.addWidget(QLabel("MCTS rounds"))
@@ -183,15 +196,25 @@ class GoMainWindow(QMainWindow):
         self.setCentralWidget(container)
 
         self.resize(780, 760)
+        self._update_mode_controls()
         self._refresh_status_only()
         QTimer.singleShot(0, self.maybe_start_ai_turn)
 
-    def _current_agent(self):
-        selected = self.agent_combo.currentText()
+    def _current_agent_for(self, player):
+        selected = (
+            self.black_agent_combo.currentText()
+            if player == Player.black
+            else self.white_agent_combo.currentText()
+        )
         if selected == "random":
             return RandomAgent()
         rounds = self.rounds_spin.value()
         return MCTSAgent(num_rounds=rounds)
+
+    def _is_ai_controlled(self, player):
+        if self.mode_combo.currentText() == "ai vs ai":
+            return True
+        return player != self.human_player
 
     def _refresh_status_only(self):
         if self.game_state.is_over():
@@ -200,8 +223,23 @@ class GoMainWindow(QMainWindow):
             self.info_label.setText(f"Game over. Winner: {winner_name}.")
             return
         turn = self.game_state.next_player.name
-        mode = self.agent_combo.currentText()
-        self.info_label.setText(f"Turn: {turn}. AI: {mode}.")
+        mode = self.mode_combo.currentText()
+        black_ai = self.black_agent_combo.currentText()
+        white_ai = self.white_agent_combo.currentText()
+        self.info_label.setText(
+            f"Turn: {turn}. Mode: {mode}. Black AI: {black_ai}. White AI: {white_ai}."
+        )
+
+    def _on_mode_changed(self, _txt):
+        self._update_mode_controls()
+        self._refresh_status_only()
+        QTimer.singleShot(0, self.maybe_start_ai_turn)
+
+    def _update_mode_controls(self):
+        human_mode = self.mode_combo.currentText() == "human vs ai"
+        self.side_combo.setEnabled(human_mode and not self.ai_busy)
+        self.pass_btn.setEnabled(human_mode and not self.ai_busy)
+        self.resign_btn.setEnabled(human_mode and not self.ai_busy)
 
     def _on_size_changed(self, txt):
         self.config.board_size = int(txt)
@@ -209,7 +247,8 @@ class GoMainWindow(QMainWindow):
 
     def _on_side_changed(self, txt):
         self.human_player = Player.black if txt.startswith("black") else Player.white
-        self.new_game()
+        if self.mode_combo.currentText() == "human vs ai":
+            self.new_game()
 
     def new_game(self):
         self._cancel_ai_thread()
@@ -229,7 +268,7 @@ class GoMainWindow(QMainWindow):
             return
         if self.game_state.is_over():
             return
-        if self.game_state.next_player != self.human_player:
+        if self._is_ai_controlled(self.game_state.next_player):
             return
 
         point = self.pixel_to_point(x, y)
@@ -242,7 +281,7 @@ class GoMainWindow(QMainWindow):
             return
         if self.game_state.is_over():
             return
-        if self.game_state.next_player != self.human_player:
+        if self._is_ai_controlled(self.game_state.next_player):
             return
         if not self.game_state.is_valid_move(move):
             self.info_label.setText("Illegal move.")
@@ -259,7 +298,7 @@ class GoMainWindow(QMainWindow):
         if self.game_state.is_over():
             self._refresh_status_only()
             return
-        if self.game_state.next_player == self.human_player:
+        if not self._is_ai_controlled(self.game_state.next_player):
             self._refresh_status_only()
             return
 
@@ -267,7 +306,7 @@ class GoMainWindow(QMainWindow):
         self._set_controls_enabled(False)
         self.info_label.setText("AI is thinking...")
 
-        agent = self._current_agent()
+        agent = self._current_agent_for(self.game_state.next_player)
         self.ai_thread = QThread()
         self.ai_worker = AIWorker(agent, self.game_state)
         self.ai_worker.moveToThread(self.ai_thread)
@@ -312,12 +351,15 @@ class GoMainWindow(QMainWindow):
 
     def _set_controls_enabled(self, enabled):
         self.new_btn.setEnabled(enabled)
+        self.mode_combo.setEnabled(enabled)
         self.pass_btn.setEnabled(enabled)
         self.resign_btn.setEnabled(enabled)
-        self.agent_combo.setEnabled(enabled)
+        self.black_agent_combo.setEnabled(enabled)
+        self.white_agent_combo.setEnabled(enabled)
         self.size_combo.setEnabled(enabled)
         self.side_combo.setEnabled(enabled)
         self.rounds_spin.setEnabled(enabled)
+        self._update_mode_controls()
 
     def point_to_pixel(self, row, col):
         size = self.game_state.board.num_rows
