@@ -31,7 +31,7 @@ def mcts_agent(game_state):
     """MCTS 智能体（占位，学生实现后替换）。"""
     try:
         from agents.mcts_agent import MCTSAgent
-        agent = MCTSAgent(num_rounds=100)
+        agent = MCTSAgent(num_rounds=120, temperature=0.0, rollout_max_depth=20)
         return agent.select_move(game_state)
     except ImportError as e:
         print(f"[WARN] MCTSAgent 未实现或导入错误: {e}")
@@ -109,6 +109,9 @@ def play_game(agent1_fn, agent2_fn, board_size=9, verbose=True):
 
         if move_count > board_size * board_size * 2:
             print("[WARN] 步数过多，强制结束")
+            # 通过连续两手 pass 结束对局，保证 winner() 能按计分规则返回结果。
+            game = game.apply_move(Move.pass_turn())
+            game = game.apply_move(Move.pass_turn())
             break
 
     duration = time.time() - start_time

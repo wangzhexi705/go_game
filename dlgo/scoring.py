@@ -141,6 +141,14 @@ def _collect_region(start_pos, board, visited=None):
     return all_points, all_borders
 
 
+def _komi_for_board(board_size):
+    """按棋盘大小返回贴目。"""
+    # 5x5 小棋盘上 7.5 过重，适当下调以减弱对白方的固定偏置。
+    if board_size == 5:
+        return 5
+    return 7.5
+
+
 def compute_game_result(game_state):
     """
     计算对局结果。
@@ -155,5 +163,5 @@ def compute_game_result(game_state):
     return GameResult(
         territory.num_black_territory + territory.num_black_stones,
         territory.num_white_territory + territory.num_white_stones,
-        komi=7.5,
+        komi=_komi_for_board(game_state.board.num_rows),
     )

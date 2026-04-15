@@ -8,7 +8,7 @@ MCTS (蒙特卡洛树搜索) 智能体模板。
 import math
 import random
 
-from dlgo.gotypes import Player
+from dlgo.gotypes import Player, Point
 from dlgo.goboard import GameState, Move
 from dlgo.scoring import compute_game_result
 
@@ -39,7 +39,12 @@ class MCTSNode:
         self.prior = prior
         # TODO: 初始化其他必要属性
         self.move = move
-        self.untried_moves = list(game_state.legal_moves())
+        legal_moves = list(game_state.legal_moves())
+        play_moves = [m for m in legal_moves if m.is_play]
+        pass_moves = [m for m in legal_moves if m.is_pass]
+        # 树搜索中默认不扩展 resign，避免在浅预算时被低价值动作污染。
+        # 同时保留 pass，确保对局能自然收束。
+        self.untried_moves = play_moves + pass_moves
 
     @property
     def value(self):
@@ -130,10 +135,11 @@ class MCTSAgent:
         temperature: 温度参数（控制探索程度）
     """
 
-    def __init__(self, num_rounds=1000, temperature=1.0, rollout_max_depth=24):
+    def __init__(self, num_rounds=120, temperature=0.0, rollout_max_depth=20):
         self.num_rounds = num_rounds
         self.temperature = temperature
         self.rollout_max_depth = rollout_max_depth
+        self.pass_visit_ratio = 0.92
 
     def select_move(self, game_state: GameState) -> Move:
         """
@@ -227,9 +233,40 @@ class MCTSAgent:
         # TODO: 根据访问次数或价值选择
         if not root.children:
             legal_moves = root.game_state.legal_moves()
+            for move in legal_moves:
+                if move.is_pass:
+                    return move
             return legal_moves[0]
 
         if self.temperature <= 1e-6:
+            play_children = [c for c in root.children if c.move.is_play]
+            pass_children = [c for c in root.children if c.move.is_pass]
+
+            if play_children:
+                best_play = max(
+                    play_children,
+                    key=lambda child: (child.visit_count, child.value),
+                )
+            else:
+                best_play = None
+
+            if (
+                pass_children
+                and self._should_consider_pass(root.game_state)
+                and best_play is not None
+            ):
+                pass_child = max(
+                    pass_children,
+                    key=lambda child: (child.visit_count, child.value),
+                )
+                if pass_child.visit_count >= self.pass_visit_ratio * max(
+                    1, best_play.visit_count
+                ):
+                    return pass_child.move
+
+            if best_play is not None:
+                return best_play.move
+
             best_child = max(
                 root.children,
                 key=lambda child: (child.visit_count, child.value),
@@ -237,12 +274,33 @@ class MCTSAgent:
             return best_child.move
 
         # 基于访问次数做温度采样：temperature 越高越探索。
+        # 采样时忽略 resign 子节点，避免评测对局中的非必要早认输。
+        candidates = [child for child in root.children if not child.move.is_resign]
+        if not candidates:
+            candidates = root.children
+
         weights = []
-        for child in root.children:
+        for child in candidates:
             visits = max(1, child.visit_count)
             weights.append(visits ** (1.0 / self.temperature))
-        selected = random.choices(root.children, weights=weights, k=1)[0]
+        selected = random.choices(candidates, weights=weights, k=1)[0]
         return selected.move
+
+    def _should_consider_pass(self, game_state: GameState) -> bool:
+        # 对手刚 pass 时，允许考虑直接收官。
+        if game_state.last_move is not None and game_state.last_move.is_pass:
+            return True
+
+        board = game_state.board
+        total_points = board.num_rows * board.num_cols
+        empties = 0
+        for row in range(1, board.num_rows + 1):
+            for col in range(1, board.num_cols + 1):
+                if board.get(Point(row, col)) is None:
+                    empties += 1
+
+        # 晚盘（空点很少）时才把 pass 作为主要候选。
+        return empties <= max(2, total_points // 6)
 
     def _heuristic_rollout_move(self, game_state: GameState) -> Move:
         """启发式rollout策略：优先提子、高气落子，并弱化无意义pass/resign。"""

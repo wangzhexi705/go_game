@@ -9,6 +9,7 @@ Dependency:
 """
 
 import sys
+import time
 from dataclasses import dataclass
 
 from PyQt6.QtCore import QObject, QPointF, QThread, QTimer, pyqtSignal
@@ -27,6 +28,7 @@ from PyQt6.QtWidgets import (
 )
 
 from agents.mcts_agent import MCTSAgent
+from agents.minimax_agent import MinimaxAgent
 from agents.random_agent import RandomAgent
 from dlgo import GameState, Move, Player, Point
 
@@ -35,6 +37,7 @@ from dlgo import GameState, Move, Player, Point
 class GuiConfig:
     board_size: int = 5
     mcts_rounds: int = 300
+    minimax_depth: int = 3
 
 
 class BoardWidget(QWidget):
@@ -130,6 +133,18 @@ class GoMainWindow(QMainWindow):
         self.ai_worker = None
         self.ai_busy = False
 
+        # Match (multi-game) state for ai vs ai.
+        self.match_active = False
+        self.match_target_games = 1
+        self.match_games_played = 0
+        self.match_results = {Player.black: 0, Player.white: 0, None: 0}
+        self.match_total_moves = 0
+        self.match_total_time = 0.0
+        self.match_agent_choice = {Player.black: None, Player.white: None}
+        self._game_start_ts = None
+        self._game_move_count = 0
+        self._pending_match_advance = False
+
         self.info_label = QLabel()
         self.board_widget = BoardWidget(self)
 
@@ -137,10 +152,10 @@ class GoMainWindow(QMainWindow):
         self.mode_combo.addItems(["human vs ai", "ai vs ai"])
 
         self.black_agent_combo = QComboBox()
-        self.black_agent_combo.addItems(["mcts", "random"])
+        self.black_agent_combo.addItems(["mcts", "minimax", "random"])
 
         self.white_agent_combo = QComboBox()
-        self.white_agent_combo.addItems(["mcts", "random"])
+        self.white_agent_combo.addItems(["mcts", "minimax", "random"])
         self.white_agent_combo.setCurrentText("random")
 
         self.size_combo = QComboBox()
@@ -155,6 +170,11 @@ class GoMainWindow(QMainWindow):
         self.rounds_spin.setSingleStep(50)
         self.rounds_spin.setValue(self.config.mcts_rounds)
 
+        self.games_spin = QSpinBox()
+        self.games_spin.setRange(1, 200)
+        self.games_spin.setSingleStep(1)
+        self.games_spin.setValue(1)
+
         self.new_btn = QPushButton("New Game")
         self.pass_btn = QPushButton("Pass")
         self.resign_btn = QPushButton("Resign")
@@ -167,6 +187,8 @@ class GoMainWindow(QMainWindow):
         self.white_agent_combo.currentTextChanged.connect(self._refresh_status_only)
         self.size_combo.currentTextChanged.connect(self._on_size_changed)
         self.side_combo.currentTextChanged.connect(self._on_side_changed)
+        self.rounds_spin.valueChanged.connect(self._refresh_status_only)
+        self.games_spin.valueChanged.connect(self._refresh_status_only)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Mode"))
@@ -179,6 +201,8 @@ class GoMainWindow(QMainWindow):
         top.addWidget(self.size_combo)
         top.addWidget(QLabel("MCTS rounds"))
         top.addWidget(self.rounds_spin)
+        top.addWidget(QLabel("Games"))
+        top.addWidget(self.games_spin)
         top.addWidget(QLabel("Human"))
         top.addWidget(self.side_combo)
         top.addStretch()
@@ -200,14 +224,41 @@ class GoMainWindow(QMainWindow):
         self._refresh_status_only()
         QTimer.singleShot(0, self.maybe_start_ai_turn)
 
+    def _match_score_text(self) -> str:
+        black_wins = self.match_results.get(Player.black, 0)
+        white_wins = self.match_results.get(Player.white, 0)
+        draws = self.match_results.get(None, 0)
+        return f"黑胜: {black_wins}  白胜: {white_wins}  平: {draws}"
+
+    def _reset_match_state(self):
+        self.match_active = False
+        self.match_target_games = 1
+        self.match_games_played = 0
+        self.match_results = {Player.black: 0, Player.white: 0, None: 0}
+        self.match_total_moves = 0
+        self.match_total_time = 0.0
+        self.match_agent_choice = {Player.black: None, Player.white: None}
+        self._pending_match_advance = False
+
+    def _start_new_game_state(self):
+        self.game_state = GameState.new_game(self.config.board_size)
+        self._game_start_ts = time.perf_counter()
+        self._game_move_count = 0
+
     def _current_agent_for(self, player):
-        selected = (
-            self.black_agent_combo.currentText()
-            if player == Player.black
-            else self.white_agent_combo.currentText()
-        )
+        if self.match_active and self.match_agent_choice.get(player) is not None:
+            selected = self.match_agent_choice[player]
+        else:
+            selected = (
+                self.black_agent_combo.currentText()
+                if player == Player.black
+                else self.white_agent_combo.currentText()
+            )
+
         if selected == "random":
             return RandomAgent()
+        if selected == "minimax":
+            return MinimaxAgent(max_depth=self.config.minimax_depth)
         rounds = self.rounds_spin.value()
         return MCTSAgent(num_rounds=rounds)
 
@@ -220,15 +271,29 @@ class GoMainWindow(QMainWindow):
         if self.game_state.is_over():
             winner = self.game_state.winner()
             winner_name = "draw" if winner is None else winner.name
-            self.info_label.setText(f"Game over. Winner: {winner_name}.")
+            if self.match_active:
+                self.info_label.setText(
+                    f"Game over. Winner: {winner_name}. Round: {self.match_games_played}/{self.match_target_games}. {self._match_score_text()}"
+                )
+            else:
+                self.info_label.setText(f"Game over. Winner: {winner_name}.")
             return
         turn = self.game_state.next_player.name
         mode = self.mode_combo.currentText()
         black_ai = self.black_agent_combo.currentText()
         white_ai = self.white_agent_combo.currentText()
-        self.info_label.setText(
-            f"Turn: {turn}. Mode: {mode}. Black AI: {black_ai}. White AI: {white_ai}."
-        )
+        if self.match_active:
+            self.info_label.setText(
+                f"Turn: {turn}. Mode: {mode}. Black AI: {black_ai}. White AI: {white_ai}. Round: {self.match_games_played + 1}/{self.match_target_games}. {self._match_score_text()}"
+            )
+        elif mode == "ai vs ai" and self.games_spin.value() > 1:
+            self.info_label.setText(
+                f"Turn: {turn}. Mode: {mode}. Black AI: {black_ai}. White AI: {white_ai}. Games: {self.games_spin.value()}."
+            )
+        else:
+            self.info_label.setText(
+                f"Turn: {turn}. Mode: {mode}. Black AI: {black_ai}. White AI: {white_ai}."
+            )
 
     def _on_mode_changed(self, _txt):
         self._update_mode_controls()
@@ -237,9 +302,12 @@ class GoMainWindow(QMainWindow):
 
     def _update_mode_controls(self):
         human_mode = self.mode_combo.currentText() == "human vs ai"
-        self.side_combo.setEnabled(human_mode and not self.ai_busy)
-        self.pass_btn.setEnabled(human_mode and not self.ai_busy)
-        self.resign_btn.setEnabled(human_mode and not self.ai_busy)
+        ai_mode = self.mode_combo.currentText() == "ai vs ai"
+        locked = self.ai_busy or self.match_active
+        self.side_combo.setEnabled(human_mode and not locked)
+        self.pass_btn.setEnabled(human_mode and not locked)
+        self.resign_btn.setEnabled(human_mode and not locked)
+        self.games_spin.setEnabled(ai_mode and not locked)
 
     def _on_size_changed(self, txt):
         self.config.board_size = int(txt)
@@ -252,7 +320,19 @@ class GoMainWindow(QMainWindow):
 
     def new_game(self):
         self._cancel_ai_thread()
-        self.game_state = GameState.new_game(self.config.board_size)
+        self._reset_match_state()
+
+        if self.mode_combo.currentText() == "ai vs ai" and self.games_spin.value() > 1:
+            self.match_active = True
+            self.match_target_games = self.games_spin.value()
+            self.match_agent_choice = {
+                Player.black: self.black_agent_combo.currentText(),
+                Player.white: self.white_agent_combo.currentText(),
+            }
+
+        self._start_new_game_state()
+        # Apply control lock immediately for match mode.
+        self._set_controls_enabled(True)
         self._refresh_status_only()
         self.board_widget.update()
         QTimer.singleShot(0, self.maybe_start_ai_turn)
@@ -288,6 +368,7 @@ class GoMainWindow(QMainWindow):
             return
 
         self.game_state = self.game_state.apply_move(move)
+        self._game_move_count += 1
         self._refresh_status_only()
         self.board_widget.update()
         QTimer.singleShot(0, self.maybe_start_ai_turn)
@@ -323,6 +404,21 @@ class GoMainWindow(QMainWindow):
             move = Move.pass_turn()
 
         self.game_state = self.game_state.apply_move(move)
+        self._game_move_count += 1
+
+        max_moves = self.config.board_size * self.config.board_size * 2
+        if self._game_move_count > max_moves and not self.game_state.is_over():
+            print("[WARN] 步数过多，强制结束（连续两手 pass）")
+            self.game_state = self.game_state.apply_move(Move.pass_turn())
+            self._game_move_count += 1
+            if not self.game_state.is_over():
+                self.game_state = self.game_state.apply_move(Move.pass_turn())
+                self._game_move_count += 1
+
+        if self.match_active and self.game_state.is_over() and not self._pending_match_advance:
+            self._record_match_game_result()
+            self._pending_match_advance = True
+
         self.board_widget.update()
         self._refresh_status_only()
 
@@ -338,6 +434,21 @@ class GoMainWindow(QMainWindow):
             self.ai_thread.deleteLater()
         self.ai_worker = None
         self.ai_thread = None
+
+        if self.match_active and self._pending_match_advance:
+            self._pending_match_advance = False
+            if self.match_games_played < self.match_target_games:
+                self._start_new_game_state()
+                self._refresh_status_only()
+                self.board_widget.update()
+                QTimer.singleShot(0, self.maybe_start_ai_turn)
+                return
+
+            self.match_active = False
+            self._set_controls_enabled(True)
+            self._show_match_stats()
+            return
+
         QTimer.singleShot(0, self.maybe_start_ai_turn)
 
     def _cancel_ai_thread(self):
@@ -347,19 +458,54 @@ class GoMainWindow(QMainWindow):
         self.ai_busy = False
         self.ai_worker = None
         self.ai_thread = None
+        self._pending_match_advance = False
         self._set_controls_enabled(True)
 
     def _set_controls_enabled(self, enabled):
-        self.new_btn.setEnabled(enabled)
-        self.mode_combo.setEnabled(enabled)
+        # Keep New Game always enabled so user can restart/cancel quickly.
+        self.new_btn.setEnabled(True)
+        self.mode_combo.setEnabled(enabled and not self.match_active)
         self.pass_btn.setEnabled(enabled)
         self.resign_btn.setEnabled(enabled)
-        self.black_agent_combo.setEnabled(enabled)
-        self.white_agent_combo.setEnabled(enabled)
-        self.size_combo.setEnabled(enabled)
+        self.black_agent_combo.setEnabled(enabled and not self.match_active)
+        self.white_agent_combo.setEnabled(enabled and not self.match_active)
+        self.size_combo.setEnabled(enabled and not self.match_active)
         self.side_combo.setEnabled(enabled)
-        self.rounds_spin.setEnabled(enabled)
+        self.rounds_spin.setEnabled(enabled and not self.match_active)
+        self.games_spin.setEnabled(enabled and not self.match_active)
         self._update_mode_controls()
+
+    def _record_match_game_result(self):
+        if self._game_start_ts is None:
+            duration = 0.0
+        else:
+            duration = time.perf_counter() - self._game_start_ts
+        winner = self.game_state.winner()
+
+        self.match_results[winner] += 1
+        self.match_total_moves += self._game_move_count
+        self.match_total_time += duration
+        self.match_games_played += 1
+
+    def _show_match_stats(self):
+        black_name = self.match_agent_choice.get(Player.black) or self.black_agent_combo.currentText()
+        white_name = self.match_agent_choice.get(Player.white) or self.white_agent_combo.currentText()
+        games = max(1, self.match_target_games)
+        avg_moves = self.match_total_moves / games
+        avg_time = self.match_total_time / games
+
+        stats = (
+            "\n========== 统计 ==========\n"
+            f"对局数: {games}\n"
+            f"黑方 ({black_name}) 胜: {self.match_results[Player.black]}\n"
+            f"白方 ({white_name}) 胜: {self.match_results[Player.white]}\n"
+            f"平局: {self.match_results[None]}\n"
+            f"平均步数: {avg_moves:.1f}\n"
+            f"平均用时: {avg_time:.2f}s\n"
+        )
+
+        print(stats)
+        QMessageBox.information(self, "统计", stats.strip())
 
     def point_to_pixel(self, row, col):
         size = self.game_state.board.num_rows

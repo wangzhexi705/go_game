@@ -31,6 +31,7 @@ class MinimaxAgent:
         self.evaluator = evaluator or self._default_evaluator
         self.cache = GameResultCache()
         self._root_player = None
+        self.pass_margin = 0.15
 
     def select_move(self, game_state: GameState) -> Move:
         """
@@ -47,9 +48,10 @@ class MinimaxAgent:
         if not legal_moves:
             return Move.pass_turn()
 
-        # 只在无落子可选时才考虑 pass/resign，避免无谓提前终局。
+        # 默认优先考虑正常落子，仅在合适时机比较 pass。
         play_moves = [m for m in legal_moves if m.is_play]
-        candidate_moves = play_moves if play_moves else legal_moves
+        pass_moves = [m for m in legal_moves if m.is_pass]
+        candidate_moves = play_moves if play_moves else pass_moves
 
         self._root_player = game_state.next_player
         best_value = float("-inf")
@@ -70,7 +72,34 @@ class MinimaxAgent:
             elif value == best_value:
                 best_moves.append(move)
 
+        if pass_moves and self._should_consider_pass(game_state):
+            pass_move = pass_moves[0]
+            pass_state = game_state.apply_move(pass_move)
+            pass_value = self.alphabeta(
+                pass_state,
+                self.max_depth - 1,
+                alpha=float("-inf"),
+                beta=float("inf"),
+                maximizing_player=False,
+            )
+            if pass_value >= best_value - self.pass_margin:
+                return pass_move
+
         return random.choice(best_moves) if best_moves else Move.pass_turn()
+
+    def _should_consider_pass(self, game_state: GameState) -> bool:
+        if game_state.last_move is not None and game_state.last_move.is_pass:
+            return True
+
+        board = game_state.board
+        total_points = board.num_rows * board.num_cols
+        empties = 0
+        for row in range(1, board.num_rows + 1):
+            for col in range(1, board.num_cols + 1):
+                if board.get(Point(row, col)) is None:
+                    empties += 1
+
+        return empties <= max(2, total_points // 6)
 
     def minimax(self, game_state, depth, maximizing_player):
         """
